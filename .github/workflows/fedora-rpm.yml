@@ -88,10 +88,10 @@ jobs:
     steps:
       # The fork first, so its clean does not wipe the upstream checkout below.
       - name: checkout this fork (for the spec)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ needs.resolve.outputs.tag }}
@@ -174,10 +174,47 @@ jobs:
           rpm -qlp "$rpm"
           rpm -qp --dump "$rpm" | grep -q '^/usr/bin/sonora '
 
-      - uses: actions/upload-artifact@v4
+      # The private key lives only in SONORA_RPM_GPG_KEY. It has no passphrase:
+      # the secret itself is the protection, and rpm cannot take a passphrase
+      # without a tty.
+      - name: sign the package
+        env:
+          GPG_KEY: ${{ secrets.SONORA_RPM_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_KEY:-}" ]; then
+            echo "::error::SONORA_RPM_GPG_KEY is not set"
+            exit 1
+          fi
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$GPG_KEY" | gpg --batch --import
+
+          fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')
+          echo "signing with $fpr"
+          for r in rpmbuild/RPMS/x86_64/sonora-*.rpm; do
+            rpm --addsign --define "_gpg_name $fpr" "$r"
+          done
+
+          pubkey=rpmbuild/RPMS/x86_64/RPM-GPG-KEY-sonora-local.asc
+          gpg --armor --export "$fpr" > "$pubkey"
+
+          # rpm -K reads the rpmdb keyring, not GNUPGHOME.
+          sudo rpm --import "$pubkey"
+          for r in rpmbuild/RPMS/x86_64/sonora-*.rpm; do
+            rpm -Kv "$r" | tee /tmp/verify.txt
+            rpm -K "$r" >/dev/null
+          done
+          # rpm 4.17 prints "key ID", newer releases print "key fingerprint".
+          grep -qiE "signature, key (ID|fingerprint).*: OK" /tmp/verify.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sonora-rpm-${{ needs.resolve.outputs.tag }}
-          path: rpmbuild/RPMS/x86_64/sonora-*.rpm
+          path: |
+            rpmbuild/RPMS/x86_64/sonora-*.rpm
+            rpmbuild/RPMS/x86_64/RPM-GPG-KEY-sonora-local.asc
           if-no-files-found: error
 
       - name: attach to release
@@ -186,12 +223,21 @@ jobs:
           TAG: ${{ needs.resolve.outputs.release }}
         run: |
           set -euo pipefail
-          rpm=$(ls rpmbuild/RPMS/x86_64/sonora-*.rpm)
-          notes="RPM built from ${{ env.UPSTREAM }}@${{ needs.resolve.outputs.tag }} (commit ${{ github.sha }} of the fork's spec) by .github/workflows/fedora-rpm.yml."
+          assets=(rpmbuild/RPMS/x86_64/sonora-*.rpm
+                  rpmbuild/RPMS/x86_64/RPM-GPG-KEY-sonora-local.asc)
+          notes=$(printf '%s\n' \
+            "RPM built from ${{ env.UPSTREAM }}@${{ needs.resolve.outputs.tag }} and signed with key C18AEFCCD1CB053D093FFF427EE86938E49566E9." \
+            "" \
+            "Verify before installing:" \
+            "" \
+            '```' \
+            "sudo rpm --import RPM-GPG-KEY-sonora-local.asc" \
+            "rpm -Kv sonora-*.rpm" \
+            '```')
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$rpm" --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "$rpm" \
+            gh release create "$TAG" "${assets[@]}" \
               --title "Sonora $VERSION (RPM build)" \
               --notes "$notes"
           fi
