@@ -1,0 +1,130 @@
+name: fedora-rpm
+
+# Compiles Sonora from this fork and packages it as an RPM.
+#
+# Upstream's release.yml cannot be reused as-is: it is tag-triggered and needs
+# secrets this fork does not have (AUR_SSH_KEY, CACHIX_AUTH_TOKEN,
+# FLATPAK_GPG_KEY), so its publish jobs would fail. This workflow only builds
+# and packages.
+#
+# Builds on ubuntu-22.04, like upstream's ci.yml, so the executable needs no
+# newer glibc than 2.35 — older than any current Fedora release ships.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to attach the RPM to
+        required: true
+        default: local-rpm
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  RUST_BACKTRACE: 1
+
+jobs:
+  rpm:
+    name: build and package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # The same set upstream's release.yml installs for its Linux build.
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake mold rpm \
+            libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libdbus-1-dev
+
+      # rust-toolchain.toml pins 1.100.0, which cargo only picks up once the
+      # toolchain is actually installed.
+      - name: rust toolchain
+        run: rustup toolchain install
+
+      - name: build
+        run: cargo build --release --locked --package sonora
+
+      - name: stage sources
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "building $VERSION"
+
+          TOP="$PWD/rpmbuild"
+          mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS}
+          install -m 755 target/release/sonora "$TOP/SOURCES/sonora"
+
+          stage=$(mktemp -d)
+          mkdir -p "$stage/completions" "$stage/icons" "$stage/icon-licenses"
+
+          # The executable prints its own completion scripts, so they always
+          # match the commands this build actually has.
+          for shell in bash zsh fish; do
+            ./target/release/sonora completions "$shell" \
+              > "$stage/completions/sonora.$shell"
+          done
+
+          install -m 644 assets/linux/sonora.desktop assets/linux/sonora.svg "$stage/"
+          cp -r assets/linux/icons/hicolor/. "$stage/icons/"
+          install -m 644 COPYING "$stage/COPYING"
+          install -m 644 docs/THIRD-PARTY.md "$stage/THIRD-PARTY.md"
+          install -m 644 assets/fonts/LICENSE.txt "$stage/LICENSE.Inter"
+
+          for licence in assets/icons/*/LICENSE; do
+            pack=$(basename "$(dirname "$licence")")
+            mkdir -p "$stage/icon-licenses/$pack"
+            install -m 644 "$licence" "$stage/icon-licenses/$pack/LICENSE"
+          done
+
+          tar -czf "$TOP/SOURCES/sonora-assets.tar.gz" -C "$stage" .
+          cp packaging/fedora/sonora.spec "$TOP/SPECS/"
+
+      - name: rpmbuild
+        run: |
+          set -euo pipefail
+          rpmbuild -bb \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "sonora_version $VERSION" \
+            --define "dist %{nil}" \
+            rpmbuild/SPECS/sonora.spec
+
+      - name: inspect the package
+        run: |
+          set -euo pipefail
+          rpm=$(ls rpmbuild/RPMS/x86_64/sonora-*.rpm)
+          echo "$rpm"
+          rpm -qip "$rpm"
+          rpm -qpR "$rpm"
+          rpm -qlp "$rpm"
+          rpm -qp --dump "$rpm" | grep -q '^/usr/bin/sonora '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sonora-rpm
+          path: rpmbuild/RPMS/x86_64/sonora-*.rpm
+          if-no-files-found: error
+
+      - name: attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          rpm=$(ls rpmbuild/RPMS/x86_64/sonora-*.rpm)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$rpm" --clobber
+          else
+            gh release create "$TAG" "$rpm" \
+              --title "Sonora $VERSION (local RPM build)" \
+              --notes "RPM built from source by .github/workflows/fedora-rpm.yml on commit $GITHUB_SHA."
+          fi
