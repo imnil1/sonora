@@ -1,11 +1,15 @@
 name: fedora-rpm
 
-# Compiles Sonora from this fork and packages it as an RPM.
+# Compiles Sonora from upstream and packages it as an RPM.
 #
-# Upstream's release.yml cannot be reused as-is: it is tag-triggered and needs
-# secrets this fork does not have (AUR_SSH_KEY, CACHIX_AUTH_TOKEN,
-# FLATPAK_GPG_KEY), so its publish jobs would fail. This workflow only builds
-# and packages.
+# Runs daily and on demand. It builds upstream's release tag directly rather
+# than this fork's main, so a stale fork can never produce an old binary: the
+# source comes from sonorahq/sonora at the resolved ref, and only the spec is
+# taken from this fork.
+#
+# Upstream's own release.yml cannot be reused as-is: it is tag-triggered and
+# needs secrets this fork does not have (AUR_SSH_KEY, CACHIX_AUTH_TOKEN,
+# FLATPAK_GPG_KEY), so its publish jobs would fail.
 #
 # Builds on ubuntu-22.04, like upstream's ci.yml, so the executable needs no
 # newer glibc than 2.35 — older than any current Fedora release ships.
@@ -13,26 +17,85 @@ name: fedora-rpm
 on:
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: Release tag to attach the RPM to
-        required: true
-        default: local-rpm
+      upstream_ref:
+        description: Upstream tag or branch to build (blank = latest release)
+        required: false
+        default: ""
+      force:
+        description: Rebuild even if a release for this version already exists
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 6 * * *"
 
 permissions:
   contents: write
+
+concurrency:
+  group: fedora-rpm
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_STRIP: symbols
   RUST_BACKTRACE: 1
+  UPSTREAM: sonorahq/sonora
 
 jobs:
+  resolve:
+    name: resolve upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      release: ${{ steps.ref.outputs.release }}
+      build: ${{ steps.ref.outputs.build }}
+    steps:
+      - name: resolve ref
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="${INPUT_REF:-}"
+          if [ -z "$ref" ]; then
+            # The latest published release; nightlies are prereleases, so they
+            # are not picked up here.
+            ref=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          fi
+          release="rpm-$ref"
+          echo "tag=$ref" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "resolved upstream $UPSTREAM@$ref"
+
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "force requested"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$release" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$release already exists, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   rpm:
     name: build and package
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      # The fork first, so its clean does not wipe the upstream checkout below.
+      - name: checkout this fork (for the spec)
+        uses: actions/checkout@v4
+
+      - name: checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: src
 
       # The same set upstream's release.yml installs for its Linux build.
       - name: system dependencies
@@ -48,21 +111,23 @@ jobs:
       # rust-toolchain.toml pins 1.100.0, which cargo only picks up once the
       # toolchain is actually installed.
       - name: rust toolchain
+        working-directory: src
         run: rustup toolchain install
 
       - name: build
+        working-directory: src
         run: cargo build --release --locked --package sonora
 
       - name: stage sources
         run: |
           set -euo pipefail
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' src/Cargo.toml | head -1)
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "building $VERSION"
+          echo "building $VERSION from ${{ needs.resolve.outputs.tag }}"
 
           TOP="$PWD/rpmbuild"
           mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS}
-          install -m 755 target/release/sonora "$TOP/SOURCES/sonora"
+          install -m 755 src/target/release/sonora "$TOP/SOURCES/sonora"
 
           stage=$(mktemp -d)
           mkdir -p "$stage/completions" "$stage/icons" "$stage/icon-licenses"
@@ -70,17 +135,18 @@ jobs:
           # The executable prints its own completion scripts, so they always
           # match the commands this build actually has.
           for shell in bash zsh fish; do
-            ./target/release/sonora completions "$shell" \
+            src/target/release/sonora completions "$shell" \
               > "$stage/completions/sonora.$shell"
           done
 
-          install -m 644 assets/linux/sonora.desktop assets/linux/sonora.svg "$stage/"
-          cp -r assets/linux/icons/hicolor/. "$stage/icons/"
-          install -m 644 COPYING "$stage/COPYING"
-          install -m 644 docs/THIRD-PARTY.md "$stage/THIRD-PARTY.md"
-          install -m 644 assets/fonts/LICENSE.txt "$stage/LICENSE.Inter"
+          install -m 644 src/assets/linux/sonora.desktop \
+            src/assets/linux/sonora.svg "$stage/"
+          cp -r src/assets/linux/icons/hicolor/. "$stage/icons/"
+          install -m 644 src/COPYING "$stage/COPYING"
+          install -m 644 src/docs/THIRD-PARTY.md "$stage/THIRD-PARTY.md"
+          install -m 644 src/assets/fonts/LICENSE.txt "$stage/LICENSE.Inter"
 
-          for licence in assets/icons/*/LICENSE; do
+          for licence in src/assets/icons/*/LICENSE; do
             pack=$(basename "$(dirname "$licence")")
             mkdir -p "$stage/icon-licenses/$pack"
             install -m 644 "$licence" "$stage/icon-licenses/$pack/LICENSE"
@@ -110,21 +176,22 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sonora-rpm
+          name: sonora-rpm-${{ needs.resolve.outputs.tag }}
           path: rpmbuild/RPMS/x86_64/sonora-*.rpm
           if-no-files-found: error
 
       - name: attach to release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.resolve.outputs.release }}
         run: |
           set -euo pipefail
           rpm=$(ls rpmbuild/RPMS/x86_64/sonora-*.rpm)
+          notes="RPM built from ${{ env.UPSTREAM }}@${{ needs.resolve.outputs.tag }} (commit ${{ github.sha }} of the fork's spec) by .github/workflows/fedora-rpm.yml."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$rpm" --clobber
           else
             gh release create "$TAG" "$rpm" \
-              --title "Sonora $VERSION (local RPM build)" \
-              --notes "RPM built from source by .github/workflows/fedora-rpm.yml on commit $GITHUB_SHA."
+              --title "Sonora $VERSION (RPM build)" \
+              --notes "$notes"
           fi
